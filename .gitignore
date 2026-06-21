@@ -1,0 +1,7 @@
+downloads/
+links/
+*.part
+*.ytdl
+*.temp
+__pycache__/
+*.pyc
