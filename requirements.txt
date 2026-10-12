@@ -1,2 +1,2 @@
-yt-dlp>=2024.12.23
+yt-dlp>=2026.8.19
 imageio-ffmpeg>=0.5.1

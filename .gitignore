@@ -5,3 +5,4 @@ links/
 *.temp
 __pycache__/
 *.pyc
+.ui_theme
