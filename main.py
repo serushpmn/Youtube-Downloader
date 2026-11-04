@@ -290,9 +290,27 @@ def require_ffmpeg() -> str:
     )
 
 
+def extract_video_id(url: str) -> str | None:
+    match = re.search(r"(?:youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{11})", url)
+    if match:
+        return match.group(1)
+    match = re.search(r"[?&]v=([A-Za-z0-9_-]{11})", url)
+    if match:
+        return match.group(1)
+    return None
+
+
 def looks_like_playlist(url: str) -> bool:
+    """True only for playlist/channel pages — not watch URLs that merely carry list=."""
     lowered = url.lower()
-    return "list=" in lowered or "/playlist" in lowered or "/channel/" in lowered
+    if "/playlist" in lowered or "/channel/" in lowered:
+        return True
+    if "/videos" in lowered and ("/@" in lowered or "/channel/" in lowered):
+        return True
+    # Mix / radio / watch-with-sidebar list params must stay single-video by default.
+    if extract_video_id(url):
+        return False
+    return "list=" in lowered
 
 
 def normalize_url(url: str) -> str:
@@ -301,6 +319,21 @@ def normalize_url(url: str) -> str:
         return "https://" + url
     if url.startswith("www."):
         return "https://" + url
+    return url
+
+
+def canonicalize_download_url(url: str, *, is_playlist: bool) -> str:
+    """
+    For single-video jobs, strip playlist/mix junk (list, index, pp, start_radio)
+    so yt-dlp never enters youtube:tab and fails on auth-only mixes.
+    """
+    url = normalize_url(url)
+    if is_playlist:
+        return url
+
+    video_id = extract_video_id(url)
+    if video_id:
+        return f"https://www.youtube.com/watch?v={video_id}"
     return url
 
 
@@ -377,6 +410,10 @@ def base_ydl_options(
         "http_headers": {
             "Referer": "https://www.youtube.com/",
             "Origin": "https://www.youtube.com",
+        },
+        # Avoid hard-fail on mix/auth playlists when webpage gets 429.
+        "extractor_args": {
+            "youtubetab": {"skip": ["authcheck"]},
         },
     }
 
@@ -642,6 +679,20 @@ def friendly_error(message: str) -> str:
             "Network timeout while contacting YouTube.\n\n"
             "Check that your VPN/proxy is running, then retry.\n"
             "This app auto-detects a local proxy on ports like 10808.\n\n"
+            f"Details: {message}"
+        )
+    if "playlists that require authentication" in lower or "youtubetab" in lower:
+        return (
+            "This looks like a Mix / auth playlist, not a normal playlist page.\n\n"
+            "Switch mode to Single (recommended for watch?v=...&list=... links),\n"
+            "or open the real playlist URL (youtube.com/playlist?list=...).\n\n"
+            f"Details: {message}"
+        )
+    if "429" in lower or "too many requests" in lower:
+        return (
+            "YouTube rate-limited this IP (HTTP 429).\n\n"
+            "Wait a minute and retry. Keep Cookies on Firefox.\n"
+            "For watch links with &list=, use Single mode — the app now strips mix params.\n\n"
             f"Details: {message}"
         )
     if "ffmpeg" in lower:
@@ -1333,6 +1384,11 @@ class YouTubeDownloaderApp:
         if looks_like_playlist(url):
             self.mode_var.set("playlist")
             self.sync_chips()
+        elif extract_video_id(url):
+            # watch?v=...&list=... is a single video with sidebar context, not a playlist job.
+            if self.mode_var.get() != "single":
+                self.mode_var.set("single")
+                self.sync_chips()
 
     def update_quality_state(self) -> None:
         mp3 = self.format_var.get() == "mp3"
@@ -1411,6 +1467,9 @@ class YouTubeDownloaderApp:
         self.set_progress(0.0)
         self.status_var.set("Working...")
         self.log(f"Starting {config.choice.media_type.upper()} · {config.choice.quality_label}")
+        self.log(f"URL: {config.url}")
+        if not config.is_playlist and config.url != normalize_url(self.url_var.get()):
+            self.log("Stripped playlist/mix parameters — downloading this video only.")
 
         if config.browser_cookies != "none":
             self.log(f"Using cookies from browser: {config.browser_cookies}")
@@ -1426,12 +1485,12 @@ class YouTubeDownloaderApp:
         worker.start()
 
     def read_config(self) -> JobConfig | None:
-        url = normalize_url(self.url_var.get())
-        if not url:
+        raw_url = normalize_url(self.url_var.get())
+        if not raw_url:
             messagebox.showerror("Missing URL", "Please enter a YouTube video or playlist URL.")
             return None
 
-        if not YOUTUBE_URL_RE.search(url) and "youtu" not in url.lower():
+        if not YOUTUBE_URL_RE.search(raw_url) and "youtu" not in raw_url.lower():
             if not messagebox.askyesno(
                 "Unusual URL",
                 "This does not look like a YouTube URL. Continue anyway?",
@@ -1466,9 +1525,7 @@ class YouTubeDownloaderApp:
             browser_cookies = "none"
 
         is_playlist = self.mode_var.get() == "playlist"
-        if looks_like_playlist(url) and not is_playlist:
-            # Keep user's choice, but warn gently in the log later via status.
-            pass
+        url = canonicalize_download_url(raw_url, is_playlist=is_playlist)
 
         output_dir = Path(self.output_dir_var.get()).expanduser()
         return JobConfig(
